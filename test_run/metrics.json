@@ -1,0 +1,29 @@
+{
+  "counts": {
+    "total_events": 200000,
+    "ml_evaluated": 200000,
+    "rawhash_evaluated": 200000,
+    "ml_rawhash_overlap": 200000
+  },
+  "accuracy": {
+    "ml": 0.33976,
+    "rawhash": 0.98569,
+    "agreement_on_overlap": 0.337185
+  },
+  "distributions": {
+    "ml_top_buckets": {
+      "1": 72233,
+      "3": 50454,
+      "4": 43085,
+      "2": 33598,
+      "0": 614
+    },
+    "rawhash_top_buckets": {
+      "3": 48151,
+      "4": 41874,
+      "1": 41270,
+      "2": 39839,
+      "0": 16839
+    }
+  }
+}

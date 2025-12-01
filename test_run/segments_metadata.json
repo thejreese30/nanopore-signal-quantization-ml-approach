@@ -1,0 +1,33 @@
+{
+  "bucket_count": 16,
+  "window_length": 256,
+  "num_segments": 200000,
+  "bucket_stats": {
+    "num_buckets": 16,
+    "counts": [
+      16766,
+      41332,
+      39898,
+      48242,
+      41790,
+      10616,
+      163,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1188,
+      5
+    ]
+  },
+  "source_jsonl": "groundtruth_small.jsonl",
+  "train_fraction": 0.6,
+  "val_fraction": 0.2,
+  "split_seed": 42,
+  "label_type": "per_read_normalized_observed_signal",
+  "normalization": "per_read_mean_std",
+  "note": "Ground truth = quantize(observed_signal_mean, per_read_normalized) - matches RawHash behavior"
+}

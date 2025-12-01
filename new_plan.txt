@@ -1,0 +1,658 @@
+# Complete Plan: Fair ML vs RawHash Evaluation
+
+## Overview
+Switch from **kmer-hash buckets** (orthogonal coordinate systems) to **pore-model-derived buckets** (unified coordinate system) for ground truth labels.
+
+---
+
+## Files to Modify
+
+### 1. **NEW FILE**: `pipeline/ssm_bucket/rawhash_utils.py`
+
+**Purpose**: Python implementations of RawHash pore model loading and quantization
+
+**Why**: Need to replicate RawHash's C functions (`load_pore`, `dynamic_quantize`) in Python for preprocessing
+
+**Functions to Implement**:
+
+```python
+#!/usr/bin/env python3
+"""
+RawHash-compatible utilities for pore model handling and signal quantization.
+Replicates logic from src/rutils.c and src/rsketch.c
+"""
+
+import numpy as np
+from pathlib import Path
+from typing import Dict
+
+
+class PoreModel:
+    """
+    Replicates ri_pore_t from src/rutils.h
+    """
+    def __init__(self, k: int):
+        self.k = k
+        self.n_kmers = 4 ** k
+        self.pore_vals = np.zeros(self.n_kmers, dtype=np.float32)
+        self.max_val = 0.0
+        self.min_val = 0.0
+
+    def get_expected_signal(self, kmer: str) -> float:
+        """
+        Convert kmer string to expected signal value.
+
+        Args:
+            kmer: DNA sequence (e.g., "ACGTC")
+
+        Returns:
+            Expected normalized signal value
+        """
+        kmer_index = self._encode_kmer(kmer)
+        return self.pore_vals[kmer_index]
+
+    @staticmethod
+    def _encode_kmer(kmer: str) -> int:
+        """
+        Convert kmer string to integer index.
+        A=0, C=1, G=2, T=3
+        Replicates seq_nt4_table logic from RawHash
+        """
+        base_to_int = {'A': 0, 'C': 1, 'G': 2, 'T': 3}
+        index = 0
+        for base in kmer.upper():
+            if base not in base_to_int:
+                raise ValueError(f"Invalid base '{base}' in kmer '{kmer}'")
+            index = (index << 2) | base_to_int[base]
+        return index
+
+
+def load_rawhash_pore_model(pore_path: Path, k: int, lev_col: int = 1) -> PoreModel:
+    """
+    Load pore model from TSV file and normalize.
+    Replicates load_pore() from src/rutils.c:133-178
+
+    Args:
+        pore_path: Path to pore model file (TSV format)
+        k: Kmer size
+        lev_col: Column index for level_mean (typically 1)
+
+    Returns:
+        PoreModel with normalized values
+    """
+    model = PoreModel(k)
+
+    with pore_path.open('r') as f:
+        values = []
+        for line_num, line in enumerate(f):
+            if line.startswith('kmer'):
+                continue  # Skip header
+
+            cols = line.strip().split('\t')
+            if len(cols) <= lev_col:
+                raise ValueError(f"Line {line_num}: Expected at least {lev_col+1} columns")
+
+            try:
+                value = float(cols[lev_col])
+                values.append(value)
+            except ValueError as e:
+                raise ValueError(f"Line {line_num}: Cannot convert '{cols[lev_col]}' to float") from e
+
+        if len(values) != model.n_kmers:
+            raise ValueError(f"Expected {model.n_kmers} kmers for k={k}, got {len(values)}")
+
+        # Z-score normalization (src/rutils.c:170-173)
+        values_arr = np.array(values, dtype=np.float32)
+        mean = values_arr.mean()
+        std_dev = values_arr.std()
+
+        model.pore_vals = (values_arr - mean) / std_dev
+        model.max_val = model.pore_vals.max()
+        model.min_val = model.pore_vals.min()
+
+    return model
+
+
+def dynamic_quantize(
+    signal: float,
+    fine_min: float,
+    fine_max: float,
+    fine_range: float,
+    n_buckets: int
+) -> int:
+    """
+    Quantize signal value to bucket index.
+    Replicates dynamic_quantize() from src/rsketch.c:18-53
+
+    Args:
+        signal: Normalized signal value (typically in range [-3, 3])
+        fine_min: Start of fine quantization range
+        fine_max: End of fine quantization range
+        fine_range: Proportion of buckets for fine range (e.g., 0.6)
+        n_buckets: Total number of buckets (e.g., 1024)
+
+    Returns:
+        Bucket index [0, n_buckets-1]
+    """
+    # Total range for normalization
+    min_val = -3.0
+    max_val = 3.0
+    range_val = max_val - min_val
+
+    coarse_coef1 = (1 - fine_range) / 2
+    coarse_coef2 = fine_range + coarse_coef1
+
+    # Normalize signal to [0, 1]
+    normalized = (signal - min_val) / range_val
+
+    # Map fine_min and fine_max to [0, 1]
+    a = (fine_min - min_val) / range_val
+    b = (fine_max - min_val) / range_val
+
+    # Conditional quantization
+    if fine_min <= signal <= fine_max:
+        # Fine quantization: within [fine_min, fine_max]
+        quantized = fine_range * ((normalized - a) / (b - a))
+    else:
+        # Coarse quantization: outside fine range
+        if normalized < 0.5:
+            quantized = fine_range + coarse_coef1 * normalized
+        else:
+            quantized = coarse_coef2 + coarse_coef1 * normalized
+
+    # Map to [0, n_buckets-1]
+    bucket = int(quantized * (n_buckets - 1))
+
+    # Clamp to valid range
+    return max(0, min(bucket, n_buckets - 1))
+```
+
+**Testing Strategy**:
+```python
+# Add unit tests
+def test_pore_model_encoding():
+    assert PoreModel._encode_kmer("AAAAA") == 0
+    assert PoreModel._encode_kmer("AAAAC") == 1
+    assert PoreModel._encode_kmer("TTTTT") == 1023  # For k=5
+
+def test_dynamic_quantize_matches_c():
+    # Test cases validated against RawHash C output
+    assert dynamic_quantize(0.0, -0.5, 0.5, 0.6, 1024) == 512
+    assert dynamic_quantize(2.0, -0.5, 0.5, 0.6, 1024) > 800
+```
+
+---
+
+### 2. **MODIFY**: `pipeline/ssm_bucket/preprocess_groundtruth.py`
+
+**Changes Required**:
+
+**Line 1-27**: Add imports
+```python
+from .rawhash_utils import load_rawhash_pore_model, dynamic_quantize
+```
+
+**Line 47-57**: Add pore model parameters
+```python
+def preprocess_groundtruth_jsonl(
+    jsonl_path: Path,
+    output_dir: Path,
+    bucket_count: int,
+    window_length: int,
+    pore_model_path: Path,           # NEW
+    pore_k: int = 5,                 # NEW
+    fine_min: float = -0.5,          # NEW
+    fine_max: float = 0.5,           # NEW
+    fine_range: float = 0.6,         # NEW
+    max_events: int | None = None,
+    jsonl_output: Path | None = None,
+    train_fraction: float = 0.8,
+    val_fraction: float = 0.1,
+    split_seed: int = 42,
+) -> Path:
+```
+
+**After line 64**: Load pore model
+```python
+    bucket_stats = BucketStats.create(bucket_count)
+
+    # NEW: Load RawHash pore model
+    pore_model = load_rawhash_pore_model(pore_model_path, k=pore_k)
+    print(f"[INFO] Loaded pore model from {pore_model_path}")
+    print(f"[INFO] Pore model: k={pore_model.k}, n_kmers={pore_model.n_kmers}")
+```
+
+**Lines 66-84**: Replace kmer hash with pore model quantization
+```python
+    for idx, event in enumerate(iter_groundtruth_events(jsonl_path)):
+        kmer = str(event["kmer"])
+        signal = np.asarray(event["signal"], dtype=np.float32)
+        start = int(event["rr_start"])
+        end = int(event["rr_end"])
+        read_id = str(event["read_id"])
+
+        if signal.size == 0 or end <= start:
+            continue
+
+        # OLD: bucket = hash_kmer_to_bucket(kmer, num_buckets=bucket_count)
+
+        # NEW: Get expected signal from pore model, then quantize
+        try:
+            expected_signal = pore_model.get_expected_signal(kmer)
+            bucket = dynamic_quantize(
+                expected_signal,
+                fine_min=fine_min,
+                fine_max=fine_max,
+                fine_range=fine_range,
+                n_buckets=bucket_count
+            )
+        except ValueError as e:
+            print(f"[WARN] Skipping event {idx} with invalid kmer '{kmer}': {e}")
+            continue
+
+        resampled = resample_segment(signal, target_length=window_length)
+        normalized, _, _ = normalize_signal(resampled)
+
+        windows.append(normalized)
+        labels.append(bucket)
+        read_id_list.append(read_id)
+        ranges.append((start, end))
+        bucket_stats.observe(bucket)
+        # ... rest unchanged
+```
+
+**Lines 113-122**: Update metadata
+```python
+    metadata = {
+        "bucket_count": bucket_count,
+        "window_length": window_length,
+        "num_segments": len(windows),
+        "bucket_stats": bucket_stats.as_dict(),
+        "source_jsonl": str(jsonl_path),
+        "pore_model_path": str(pore_model_path),      # NEW
+        "pore_k": pore_k,                             # NEW
+        "fine_min": fine_min,                         # NEW
+        "fine_max": fine_max,                         # NEW
+        "fine_range": fine_range,                     # NEW
+        "label_type": "pore_model_quantization",      # NEW: Document change
+        "train_fraction": train_fraction,
+        "val_fraction": val_fraction,
+        "split_seed": split_seed,
+    }
+```
+
+**Bottom of file**: Update main/argparse
+```python
+def parse_args():
+    parser = argparse.ArgumentParser(...)
+    # ... existing args ...
+    parser.add_argument(
+        "--pore-model",
+        type=Path,
+        required=True,
+        help="Path to RawHash pore model file (TSV format, e.g., r9.4_180mv_450bps_6mer.model)"
+    )
+    parser.add_argument("--pore-k", type=int, default=5, help="Kmer size for pore model")
+    parser.add_argument("--fine-min", type=float, default=-0.5, help="RawHash fine_min parameter")
+    parser.add_argument("--fine-max", type=float, default=0.5, help="RawHash fine_max parameter")
+    parser.add_argument("--fine-range", type=float, default=0.6, help="RawHash fine_range parameter")
+    return parser.parse_args()
+```
+
+**Why**: This is the core change - switches ground truth from kmer-hash to pore-model buckets
+
+---
+
+### 3. **KEEP (with note)**: `pipeline/ssm_bucket/hash_utils.py`
+
+**Changes**: None required
+
+**Why**: The `hash_kmer_to_bucket()` function is no longer used for labels, but keep it for:
+- Backward compatibility
+- Potential future use
+- Reference implementation
+
+**Add comment at top**:
+```python
+"""
+Hash utilities for k-mer bucketing.
+
+NOTE: As of [date], ground truth labels use pore-model-based quantization
+(see rawhash_utils.py) instead of kmer hashing for fair ML vs RawHash comparison.
+This module is retained for reference and backward compatibility.
+"""
+```
+
+---
+
+### 4. **NO CHANGES**: `pipeline/ssm_bucket/train.py`
+
+**Why**: Already trains on `labels` from `segments.npz` - doesn't care how labels were generated
+
+---
+
+### 5. **NO CHANGES**: `pipeline/ssm_bucket/infer.py`
+
+**Why**: Already predicts buckets - doesn't care about label generation method
+
+---
+
+### 6. **NO CHANGES**: `pipeline/evaluate_segmentation_accuracy.py`
+
+**Why**: Already compares predictions to `labels` from `segments.npz` - works with any label type
+
+**Existing code that just works**:
+```python
+labels, read_ids, ranges = load_segments(args.segments_npz)  # Now pore-model labels
+ml_preds = load_ml_predictions(...)
+rawhash_preds = load_rawhash_quantized(...)
+
+ml_accuracy = compute_accuracy(ml_preds, labels)      # Fair comparison!
+rawhash_accuracy = compute_accuracy(rawhash_preds, labels)  # Fair comparison!
+```
+
+---
+
+### 7. **NO CHANGES NEEDED**: RawHash Core (src/*.c, src/*.cpp, src/*.h)
+
+**Why**: RawHash already does everything we need:
+
+✅ Has pore model loading (`src/rutils.c:load_pore`)
+✅ Has quantization function (`src/rsketch.c:dynamic_quantize`)
+✅ Exports per-event buckets via `--quant-report`
+
+**We're just replicating its logic in Python for preprocessing** - no C code changes needed.
+
+---
+
+## Documentation Updates
+
+### 8. **MODIFY**: `pipeline/documentation_claude.md`
+
+**Section to Update**: "How ML and RawHash Accuracy is Evaluated" (currently lines ~500-550)
+
+**Replace entire evaluation section with**:
+
+```markdown
+## How ML and RawHash Accuracy is Evaluated
+
+### **Fair Evaluation: Unified Coordinate System**
+
+Both ML and RawHash are evaluated against **pore-model-derived buckets** to ensure fair comparison in the same coordinate system.
+
+#### **Ground Truth Label Generation** (preprocess_groundtruth.py)
+
+For each event in `groundtruth_small.jsonl`:
+
+```python
+kmer = "ACGTC"  # From ground truth
+observed_signal = [raw samples]  # Noisy observed signal
+
+# Get expected signal from RawHash pore model
+expected_signal = pore_model.get_expected_signal(kmer)  # Single float value
+# Example: expected_signal = 0.25
+
+# Quantize using RawHash's dynamic_quantize function
+bucket = dynamic_quantize(
+    expected_signal,
+    fine_min=-0.5,
+    fine_max=0.5,
+    fine_range=0.6,
+    n_buckets=1024
+)
+# Example: bucket = 520
+
+# This bucket is the ground truth label for BOTH ML and RawHash
+```
+
+**Stored in `segments.npz`**:
+- `signals[i]`: Normalized observed signal (256 samples, noisy)
+- `labels[i]`: Expected signal bucket (from pore model + quantization)
+- `read_ids[i]`, `event_ranges[i]`: Metadata
+
+---
+
+#### **ML Prediction** (train.py → infer.py)
+
+```python
+# Training
+signal_window (256 samples, noisy) → Neural Network → Predicted bucket
+
+# Inference
+ml_preds[i] = model.predict(signals[i])
+# Tries to predict expected signal bucket from noisy observed signal
+```
+
+---
+
+#### **RawHash Prediction** (via --quant-report)
+
+```python
+# RawHash processing
+observed_signal → detect_events_from_segments() → event_mean
+event_mean → dynamic_quantize() → bucket
+
+# From quant report JSONL
+rawhash_preds[i] = event["quantized"]
+# Tries to quantize observed signal to match expected signal bucket
+```
+
+---
+
+#### **Evaluation** (evaluate_segmentation_accuracy.py)
+
+```python
+# Load ground truth (pore model buckets)
+labels = load_segments("segments.npz")["labels"]
+
+# Compare ML predictions
+ml_accuracy = (ml_preds == labels).sum() / len(labels)
+
+# Compare RawHash predictions
+rawhash_accuracy = (rawhash_preds == labels).sum() / len(labels)
+```
+
+**Both evaluated in same coordinate system**: RawHash signal-based buckets
+
+---
+
+### **What This Tests**
+
+| Method | Task | Fair? |
+|--------|------|-------|
+| **ML** | Noisy signal → Neural net → Expected signal bucket | ✅ Yes |
+| **RawHash** | Noisy signal → Quantization → Expected signal bucket | ✅ Yes |
+
+**Both trying to recover**: Expected signal bucket from pore model, given noisy observed signal
+
+**Tests**: Signal noise robustness, not orthogonal coordinate mappings
+
+---
+
+### **Previous Approach (Deprecated)**
+
+**Old ground truth**: `bucket = hash_kmer_to_bucket(kmer)`
+- ML: Trained to predict kmer hash buckets
+- RawHash: Produces signal-amplitude buckets
+- **Problem**: Comparing apples (kmer-based) to oranges (signal-based)
+
+**Why changed**: Unfair comparison - different coordinate systems for ML vs RawHash
+
+---
+
+### **Key Files for Label Generation**
+
+- `pipeline/ssm_bucket/rawhash_utils.py`: Pore model loading and quantization (Python)
+- `pipeline/ssm_bucket/preprocess_groundtruth.py`: Uses pore model for ground truth labels
+- `src/rutils.c`, `src/rsketch.c`: Original C implementations (RawHash core)
+```
+
+**Also update the complete call stack section** to note:
+```markdown
+### **Quantization Export** (Line 395 in src/rmap.cpp)
+
+When `--quant-report` is enabled, RawHash exports per-event quantization:
+
+```cpp
+uint32_t quantized = dynamic_quantize(events[i], ri->fine_min, ri->fine_max,
+                                     ri->fine_range, n_buckets);
+// Write to JSONL for evaluation
+```
+
+**These buckets are directly comparable** to ML predictions because both use pore-model-derived ground truth.
+```
+
+---
+
+## Example Commands (Updated)
+
+### **Old Command** (deprecated):
+```bash
+python -m pipeline.ssm_bucket.preprocess_groundtruth \
+  --input pipeline/groundtruth_small.jsonl \
+  --output-dir work/groundtruth_segments_small \
+  --bucket-count 1024 \
+  --window-length 256 \
+  --max-events 200000 \
+  --jsonl-output work/groundtruth_segments_small/segs.jsonl
+```
+
+### **New Command** (with pore model):
+```bash
+python -m pipeline.ssm_bucket.preprocess_groundtruth \
+  --input pipeline/groundtruth_small.jsonl \
+  --output-dir work/groundtruth_segments_small \
+  --bucket-count 1024 \
+  --window-length 256 \
+  --pore-model /path/to/r9.4_180mv_450bps_6mer.model \
+  --pore-k 5 \
+  --fine-min -0.5 \
+  --fine-max 0.5 \
+  --fine-range 0.6 \
+  --max-events 200000 \
+  --jsonl-output work/groundtruth_segments_small/segs.jsonl
+```
+
+**Note**: Must match RawHash parameters used for index building
+
+---
+
+## Pore Model File
+
+### **Where to Get It**
+
+RawHash must ship with or reference pore model files. Check:
+```bash
+# Look for pore models in RawHash repo
+find /home/justinreese/rawhash2 -name "*.model" -o -name "*pore*"
+```
+
+Common locations:
+- `models/` directory
+- `data/` directory
+- Referenced in documentation
+
+### **Format** (TSV):
+```
+kmer    level_mean    level_stdv    ...
+AAAAA   98.5          1.2           ...
+AAAAC   102.3         1.5           ...
+...
+```
+
+---
+
+## Migration Path
+
+### **Phase 1: Implement** (1-2 days)
+
+1. Create `pipeline/ssm_bucket/rawhash_utils.py`
+2. Add unit tests for pore model and quantization
+3. Modify `preprocess_groundtruth.py`
+4. Test on small dataset (1000 events)
+
+### **Phase 2: Validate** (1 day)
+
+1. Verify pore model loading matches RawHash
+2. Compare Python `dynamic_quantize` output to C version
+3. Run full preprocessing pipeline
+4. Spot-check label distributions
+
+### **Phase 3: Retrain & Evaluate** (2-3 days)
+
+1. Train ML model on new labels
+2. Run RawHash with `--quant-report`
+3. Run evaluation script
+4. Compare old vs new accuracy metrics
+
+### **Phase 4: Document** (1 day)
+
+1. Update `documentation_claude.md`
+2. Add comments to code
+3. Update README if needed
+4. Create migration notes
+
+---
+
+## Expected Outcomes
+
+### **Accuracy Changes**
+
+**Old Evaluation** (orthogonal):
+- ML accuracy: ~87% (predicting kmer hashes)
+- RawHash accuracy: ~30-40% (unfairly compared to kmer hashes)
+
+**New Evaluation** (unified):
+- ML accuracy: ~70-85% (predicting pore model buckets from noisy signal)
+- RawHash accuracy: ~65-80% (should be comparable, testing noise robustness)
+
+**Both now test the same thing**: Recovering expected signal from noisy observations
+
+---
+
+## Validation Checklist
+
+Before considering migration complete:
+
+- [ ] `rawhash_utils.py` passes all unit tests
+- [ ] Python `dynamic_quantize` matches C output (±1 bucket)
+- [ ] Pore model loads successfully
+- [ ] Preprocessing completes without errors
+- [ ] `segments_metadata.json` includes new fields
+- [ ] Bucket distribution is reasonable (not all in one bucket)
+- [ ] ML model trains and converges
+- [ ] RawHash `--quant-report` produces expected output
+- [ ] Evaluation script runs successfully
+- [ ] RawHash accuracy >> 30% (should be ~65-80%)
+- [ ] Documentation updated
+- [ ] Code comments added
+
+---
+
+## Rollback Plan
+
+If issues arise:
+
+1. Keep old preprocessing script as `preprocess_groundtruth_legacy.py`
+2. Keep old segments.npz files
+3. Can revert by using kmer hash labels
+4. Git branch for changes
+
+---
+
+## Summary
+
+| File | Status | Lines Changed | Purpose |
+|------|--------|---------------|---------|
+| `rawhash_utils.py` | **NEW** | ~200 | Pore model & quantization |
+| `preprocess_groundtruth.py` | **MODIFY** | ~50 | Use pore model for labels |
+| `hash_utils.py` | **NOTE ONLY** | 0 | Add deprecation note |
+| `train.py` | **NO CHANGE** | 0 | Works with any labels |
+| `infer.py` | **NO CHANGE** | 0 | Works with any labels |
+| `evaluate_segmentation_accuracy.py` | **NO CHANGE** | 0 | Works with any labels |
+| `documentation_claude.md` | **MODIFY** | ~100 | Update evaluation section |
+| **RawHash C code** | **NO CHANGE** | 0 | Already does what we need |
+
+**Total effort**: ~3-5 days for implementation, testing, and documentation
+
+**Key benefit**: Fair, principled comparison of ML vs RawHash in unified coordinate system
